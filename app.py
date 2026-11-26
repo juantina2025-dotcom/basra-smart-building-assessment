@@ -966,7 +966,7 @@ def _excel_number(value, field_name):
     return float(numeric_value)
 
 
-UPLOAD_ASSESSMENT_PROTOCOL = "B01_COUNT_OR_RECORD_WEIGHTS_V2"
+UPLOAD_ASSESSMENT_PROTOCOL = "B01_COUNT_AWARE_V1"
 
 
 def _upload_optional_number(value):
@@ -1031,86 +1031,17 @@ def _clear_upload_derived_results():
     st.session_state.pop("uploaded_complete_assessment", None)
 
 
-def _attach_upload_element_counts(
-    excel_file, elements, sheet_name, *, allow_workbook_record_weights=True
-):
-    """Prefer explicit counts; otherwise accept a complete declared record-weight basis."""
+def _attach_upload_element_counts(excel_file, elements, sheet_name):
+    """Read explicit counts by ID. Missing counts never imply one element per row."""
     data = elements.copy()
     context = _upload_import_context(excel_file)
-    missing_markers = {"", "not available", "not provided", "not documented", "pending", "n/a", "na", "unknown"}
-
-    # Preserve supplied record weights before the count-aware calculation resets G.
-    raw_record_weights = (
-        data["Applied_Element_Weight"].copy()
-        if "Applied_Element_Weight" in data.columns
-        else pd.Series(np.nan, index=data.index)
-    )
-    data["Workbook_Applied_Element_Weight"] = raw_record_weights
-    numeric_record_weights = pd.to_numeric(raw_record_weights, errors="coerce")
-    record_weight_is_bool = raw_record_weights.map(
-        lambda value: isinstance(value, (bool, np.bool_))
-    )
-
-    def validated_counts(values, label):
-        missing = values.apply(_excel_text).str.lower().isin(missing_markers)
-        numeric = pd.to_numeric(values.where(~missing), errors="coerce")
-        boolean_values = values.map(lambda value: isinstance(value, (bool, np.bool_)))
-        invalid = ~missing & (
-            numeric.isna() | ~np.isfinite(numeric) | (numeric <= 0)
-            | ~np.isclose(numeric, np.round(numeric), rtol=0.0, atol=1e-9)
-            | boolean_values
-        )
-        if invalid.any():
-            raise ValueError(
-                f"{label} must be a positive whole number when supplied. Review Element_ID: "
-                + ", ".join(data.loc[invalid, "Element_ID"].tolist())
-            )
-        return numeric.astype(float)
-
-    # These are per-record count fields. Category totals and stock quantities
-    # are deliberately not aliases for element counts.
-    count_fields = [
-        name for name in (
-            "Element_Count", "Represented_Units",
-            "Original_Verified_Column_Count", "Original_Column_Count",
-        ) if name in data.columns
-    ]
-    if count_fields:
-        raw_counts = pd.Series(np.nan, index=data.index, dtype=float)
-        count_sources = pd.Series("", index=data.index, dtype=object)
-        for field in count_fields:
-            values = validated_counts(data[field], field)
-            provided = values.notna()
-            if field in {"Original_Verified_Column_Count", "Original_Column_Count"}:
-                wrong_category = provided & data["Element_Type"].ne("Column")
-                if wrong_category.any():
-                    raise ValueError(
-                        f"{field} is a Column count field. Review Element_ID: "
-                        + ", ".join(data.loc[wrong_category, "Element_ID"].tolist())
-                    )
-            overlap = raw_counts.notna() & provided
-            conflict = overlap & ~np.isclose(
-                raw_counts, values, rtol=0.0, atol=1e-9, equal_nan=True
-            )
-            if conflict.any():
-                raise ValueError(
-                    "Conflicting explicit count fields for Element_ID: "
-                    + ", ".join(data.loc[conflict, "Element_ID"].tolist())
-                )
-            take = raw_counts.isna() & provided
-            raw_counts.loc[take] = values.loc[take]
-            if "Count_Source" in data.columns:
-                references = data["Count_Source"].apply(_excel_text)
-            elif field == "Element_Count":
-                references = pd.Series("", index=data.index)
-            else:
-                # A header containing 'Verified' is retained as a source
-                # locator only; it does not confer independent verification.
-                references = pd.Series(f"{sheet_name}.{field}", index=data.index)
-            count_sources.loc[take] = references.loc[take]
-        context["sources"]["DI element counts"] = "; ".join(
-            f"{sheet_name}.{name}" for name in count_fields
-        )
+    if "Element_Count" in data.columns:
+        raw_counts = data["Element_Count"].copy()
+        if "Count_Source" in data.columns:
+            count_sources = data["Count_Source"].apply(_excel_text)
+        else:
+            count_sources = pd.Series("", index=data.index)
+        context["sources"]["DI element counts"] = f"{sheet_name}.Element_Count"
     else:
         records = {}
         source_label = "Not provided; no one-element-per-row assumption"
@@ -1151,13 +1082,27 @@ def _attach_upload_element_counts(
         ).fillna("")
         context["sources"]["DI element counts"] = source_label
 
-
-    numeric = validated_counts(raw_counts, "Element_Count")
-    data["Element_Count"] = numeric
+    missing_markers = {"", "not available", "not provided", "not documented", "pending", "n/a", "na", "unknown"}
+    missing = raw_counts.apply(_excel_text).str.lower().isin(missing_markers)
+    numeric = pd.to_numeric(raw_counts.where(~missing), errors="coerce")
+    boolean_values = raw_counts.map(lambda value: isinstance(value, (bool, np.bool_)))
+    invalid = ~missing & (
+        numeric.isna() | ~np.isfinite(numeric) | (numeric <= 0)
+        | ~np.isclose(numeric, np.round(numeric), rtol=0.0, atol=1e-9)
+        | boolean_values
+    )
+    if invalid.any():
+        raise ValueError(
+            "Element_Count must be a positive whole number when supplied. Review Element_ID: "
+            + ", ".join(data.loc[invalid, "Element_ID"].tolist())
+        )
+    data["Element_Count"] = numeric.astype(float)
     data["Count_Source"] = count_sources
     source_known = ~count_sources.str.lower().isin(
         missing_markers | {"unsupported", "unverified", "not independently verified"}
     )
+    # Explicit numeric counts are inputs, as in the workbook. A source reference
+    # qualifies their evidence status; it is not a numerical calculation gate.
     data["Count_Provided"] = numeric.notna()
     data["Count_Source_Provided"] = numeric.notna() & source_known
     data["Count_Status"] = np.where(
@@ -1174,9 +1119,7 @@ def _attach_upload_element_counts(
     data["Group_Rows_in_Category"] = data.groupby("Element_Type")["Element_ID"].transform("size")
     data["Elements_in_Category"] = np.nan
     data["Applied_Element_Weight"] = np.nan
-    data["Declared_Record_Weights_Used"] = False
-    data["DI_Weight_Basis"] = "Pending - element counts"
-    for category, group in data.groupby("Element_Type"):
+    for _, group in data.groupby("Element_Type"):
         if group["Count_Provided"].all():
             total = float(group["Element_Count"].sum())
             if not np.isfinite(total) or total <= 0:
@@ -1185,39 +1128,6 @@ def _attach_upload_element_counts(
             data.loc[group.index, "Applied_Element_Weight"] = (
                 group["Category_AHP_Weight"] * group["Element_Count"] / total
             )
-            data.loc[group.index, "DI_Weight_Basis"] = "Explicit element counts"
-        elif group["Count_Provided"].any():
-            # Never mix partial physical counts with a record-weight fallback.
-            continue
-        elif allow_workbook_record_weights:
-            supplied = numeric_record_weights.loc[group.index]
-            valid = (
-                supplied.notna() & np.isfinite(supplied) & (supplied > 0)
-                & ~record_weight_is_bool.loc[group.index]
-            )
-            category_weight = float(group["Category_AHP_Weight"].iloc[0])
-            valid_total = valid.all() and np.isclose(
-                float(supplied.sum()), category_weight, rtol=0.0, atol=1e-8
-            )
-            if valid_total:
-                # Normalize only the accepted rounding residual, preserving
-                # the supplied within-category proportions and raw values.
-                data.loc[group.index, "Applied_Element_Weight"] = (
-                    supplied * category_weight / float(supplied.sum())
-                )
-                data.loc[group.index, "Declared_Record_Weights_Used"] = True
-                data.loc[group.index, "DI_Weight_Basis"] = "Workbook assessment-record weights"
-                data.loc[group.index, "Count_Status"] = "Not supplied - record weights used"
-                context["sources"][f"DI record weights ({category})"] = (
-                    f"{sheet_name}.Applied_Element_Weight; validated declared record weights"
-                )
-                # Counts and their category totals remain unknown (NaN).
-            else:
-                context["warnings"].append(
-                    f"DI record weights were not accepted for {category}: all must be finite, "
-                    "positive numeric values and sum to the category AHP weight within 1e-8. "
-                    "No element counts are imputed."
-                )
     return data
 
 
@@ -1254,57 +1164,15 @@ def _upload_source_qualifications(excel_file):
     return messages
 
 
-def _declared_zero_assessment_basis(row):
-    """Recognize explicit zero declarations, preserving their evidence basis."""
-    if _explicit_sound_observation(row):
-        return "Explicit sound observation"
-
-    element_id = _excel_text(row.get("Element_ID"))
-    if not element_id:
-        return ""
-    source_list = _excel_text(row.get("Source_Element_List"))
-    source_note = " ".join(_excel_text(row.get("Source_Audit_Note")).split())
-    count = _upload_optional_number(row.get("Element_Count"))
-    if count is not None and count > 0 and float(count).is_integer() and source_list:
-        members = [member.strip() for member in source_list.split(",") if member.strip()]
-        expected_prefix = (
-            f"Traceability grouping of {int(count)} source-listed elements "
-            "with no retained damage record."
-        )
-        declared_clauses = [
-            clause.strip().lower()
-            for sentence in source_note.split(".")
-            for clause in sentence.split(";")
-        ]
-        if (
-            len(members) == int(count) and len(set(members)) == len(members)
-            and source_note.lower().startswith(expected_prefix.lower())
-            and "no damage is assigned to this row" in declared_clauses
-        ):
-            return "Declared zero assessment - source-listed group"
-
-    confirmation = " ".join(_excel_text(row.get("PLI_No_Damage_Confirmation")).lower().split())
-    confirmation_source = " ".join(_excel_text(row.get("Condition_Confirmation_Source")).split())
-    source_parts = confirmation_source.split(":", 1)
-    if (
-        confirmation == "undamaged" and len(source_parts) == 2
-        and source_parts[0].lower().startswith("user confirmation in this conversation")
-        and source_parts[1].strip().rstrip(".").lower() == f"{element_id} is undamaged".lower()
-    ):
-        return "User-provided whole-element no-damage confirmation"
-    return ""
-
-
 def _aggregate_b01_uploaded_di(elements, element_di_map):
     elements = elements.copy()
     elements["Element_DI"] = elements["Element_ID"].map(element_di_map)
     elements["Damage_Record_Status"] = "Recorded damage"
     unobserved = elements["Element_DI"].isna()
-    zero_basis = elements.apply(_declared_zero_assessment_basis, axis=1)
-    declared_zero = zero_basis.ne("") & unobserved
-    elements.loc[declared_zero, "Element_DI"] = 0.0
-    elements.loc[declared_zero, "Damage_Record_Status"] = zero_basis.loc[declared_zero]
-    elements.loc[unobserved & ~declared_zero, "Damage_Record_Status"] = "Pending - no damage observation"
+    sound = elements.apply(_explicit_sound_observation, axis=1) & unobserved
+    elements.loc[sound, "Element_DI"] = 0.0
+    elements.loc[sound, "Damage_Record_Status"] = "Explicit sound observation"
+    elements.loc[unobserved & ~sound, "Damage_Record_Status"] = "Pending - no damage observation"
     category_rows = []
     pending_reasons = []
     elements["Weighted_DI"] = np.nan
@@ -1326,15 +1194,6 @@ def _aggregate_b01_uploaded_di(elements, element_di_map):
             method = "Explicitly provided element counts"
             elements.loc[group.index, "Weighted_DI"] = (
                 group["Applied_Element_Weight"] * group["Element_DI"]
-            )
-        elif group["Declared_Record_Weights_Used"].all():
-            record_weights = group["Applied_Element_Weight"].astype(float)
-            grade = float(
-                (record_weights * group["Element_DI"]).sum() / record_weights.sum()
-            )
-            method = "Workbook assessment-record weights"
-            elements.loc[group.index, "Weighted_DI"] = (
-                record_weights * group["Element_DI"]
             )
         elif len(group) == 1:
             grade = float(group["Element_DI"].iloc[0])
@@ -1527,24 +1386,7 @@ def _compare_saved_excel(excel_file, info, result):
     if "App_Export" not in excel_file.sheet_names:
         return comparison
 
-    # Preserve supplied export layouts: B07 uses row 2 and DI_raw/PLI_raw.
-    export_grid = _upload_sheet_grid(excel_file, "App_Export")
-    header_rows = []
-    index_headers = {"DI", "DI_raw", "PLI", "PLI_raw", "PLI_Raw_Loss", "TRI", "SI", "FAI"}
-    for row_number in range(min(10, len(export_grid))):
-        labels = [_excel_text(value) for value in export_grid.iloc[row_number]]
-        if "Building_ID" in labels and len(index_headers.intersection(labels)) >= 2:
-            header_rows.append(row_number)
-    if len(header_rows) > 1:
-        comparison.attrs["warnings"].append(
-            "App_Export contains ambiguous header rows; saved values cannot be compared."
-        )
-        return comparison
-    if header_rows:
-        export = pd.read_excel(excel_file, sheet_name="App_Export", header=header_rows[0])
-        export.columns = [str(column).strip() for column in export.columns]
-    else:
-        export = _read_table(excel_file, "App_Export")
+    export = _read_table(excel_file, "App_Export")
     building_id = _excel_text(info.get("Building_ID"))
     saved_row = None
     if building_id and "Building_ID" in export.columns:
@@ -1575,10 +1417,8 @@ def _compare_saved_excel(excel_file, info, result):
             continue
         source_column = index_name
         convert_benefit = False
-        if index_name == "DI":
-            source_column = next((name for name in ["DI", "DI_raw"] if name in export.columns), None)
-        elif index_name == "PLI":
-            raw_columns = ["PLI_Raw_Loss", "PLI", "PLI_raw"]
+        if index_name == "PLI":
+            raw_columns = ["PLI_Raw_Loss", "PLI"]
             benefit_columns = ["PLI_Benefit_Score", "PLI_Benefit"]
             source_column = next((name for name in raw_columns if name in export.columns), None)
             if source_column is None:
@@ -2013,12 +1853,6 @@ def _read_active_pli_inputs(excel_file, elements):
 def _finish_upload_review(excel_file, result):
     context = _upload_import_context(excel_file)
     result["Import_Protocol"] = UPLOAD_ASSESSMENT_PROTOCOL
-    result["Record_Weight_Policy"] = (
-        "Automatic validated workbook record weights"
-        if context.get("allow_workbook_record_weights", True)
-        else "Explicit counts or exact algebraic cancellation"
-    )
-    result["Record_Weight_Categories"] = []
     required = (
         ["DI", "PLI", "SI", "FAI"] if result["template_type"] == "Complete Building Assessment"
         else [result["template_type"]] if result["template_type"] in {"DI", "PLI", "SI"}
@@ -2028,18 +1862,6 @@ def _finish_upload_review(excel_file, result):
     if "di_elements" in result:
         context["warnings"].extend(_di_review_messages(result["di_elements"], result.get("DI")))
         result["di_categories"] = pd.DataFrame(result["di_elements"].attrs.get("category_results", []))
-        record_categories = result["di_elements"].loc[
-            result["di_elements"]["DI_Count_Method"].eq("Workbook assessment-record weights"),
-            "Element_Type",
-        ].drop_duplicates().tolist()
-        result["Record_Weight_Categories"] = record_categories
-        if record_categories:
-            context["infos"].append(
-                "DI uses the workbook's assessment-record weights for: "
-                + ", ".join(record_categories)
-                + ". These declared weights define the assessment-record basis; "
-                "physical member counts are neither inferred nor independently verified."
-            )
     context["warnings"].extend(_upload_source_qualifications(excel_file))
     if result["template_type"] == "Complete Building Assessment":
         comparison = _compare_saved_excel(excel_file, result["building_info"], result)
@@ -2051,7 +1873,7 @@ def _finish_upload_review(excel_file, result):
     result["Import_Info"] = list(dict.fromkeys(context["infos"]))
     result["Assessment_Status"] = (
         "Pending — input completion required" if result["Pending_Indices"]
-        else "Calculated — source notes available" if result["Import_Warnings"]
+        else "Calculated — source review pending" if result["Import_Warnings"]
         else "Calculated — input checks passed"
     )
     result["AI_Ready"] = _upload_ai_ready(result)
@@ -2122,12 +1944,7 @@ def _prepare_element_inventory(excel_file, system, sheet_name="Element_Inventory
 
     elements["Category_AHP_Weight"] = elements["Element_Type"].map(approved_weights).astype(float)
 
-    elements = _attach_upload_element_counts(
-        excel_file, elements, sheet_name,
-        allow_workbook_record_weights=_upload_import_context(excel_file).get(
-            "allow_workbook_record_weights", True
-        ),
-    )
+    elements = _attach_upload_element_counts(excel_file, elements, sheet_name)
 
     if require_quantity:
         elements["Total_Quantity"] = pd.to_numeric(
@@ -2237,34 +2054,6 @@ def _extract_di_from_excel(excel_file, info):
         element_di_map = {}
 
     di_value, elements = _aggregate_b01_uploaded_di(elements, element_di_map)
-    context = _upload_import_context(excel_file)
-    declared_groups = elements.loc[
-        elements["Damage_Record_Status"].eq("Declared zero assessment - source-listed group"),
-        "Element_ID",
-    ].tolist()
-    if declared_groups:
-        context["sources"]["DI declared-zero groups"] = (
-            "Element_Inventory.Element_Count, Source_Element_List, Source_Audit_Note"
-        )
-        context["infos"].append(
-            "DI retains the workbook\'s declared zero-assessment convention for: "
-            + ", ".join(declared_groups)
-            + ". The listed group counts and explicit zero assignment are used; "
-            "this is not an independent field confirmation of sound condition."
-        )
-    confirmed_elements = elements.loc[
-        elements["Damage_Record_Status"].eq("User-provided whole-element no-damage confirmation"),
-        "Element_ID",
-    ].tolist()
-    if confirmed_elements:
-        context["sources"]["DI whole-element no-damage confirmation"] = (
-            "Element_Inventory.PLI_No_Damage_Confirmation + Condition_Confirmation_Source"
-        )
-        context["infos"].append(
-            "DI uses an explicit user-provided whole-element no-damage confirmation for: "
-            + ", ".join(confirmed_elements)
-            + ". A PLI-only zero-loss value is not used as a DI observation."
-        )
 
     return di_value, system, elements, damages
 
@@ -2773,11 +2562,7 @@ def _validate_complete_building_info(info):
         raise ValueError("Number_of_Floors must be an integer within 1–4.")
 
 
-def process_uploaded_assessment_workbook(
-    file_bytes, *, allow_workbook_record_weights=True
-):
-    if not isinstance(allow_workbook_record_weights, (bool, np.bool_)):
-        raise ValueError("allow_workbook_record_weights must be True or False.")
+def process_uploaded_assessment_workbook(file_bytes):
     try:
         excel_file = pd.ExcelFile(BytesIO(file_bytes), engine="openpyxl")
     except ImportError as exc:
@@ -2787,13 +2572,6 @@ def process_uploaded_assessment_workbook(
     except Exception as exc:
         raise ValueError("The uploaded file could not be opened as a valid .xlsx workbook.") from exc
 
-    context = _upload_import_context(excel_file)
-    context["allow_workbook_record_weights"] = bool(allow_workbook_record_weights)
-    context["sources"]["DI weighting policy"] = (
-        "Explicit counts first; validated workbook record weights for count-free categories"
-        if allow_workbook_record_weights else
-        "Explicit counts or exact algebraic cancellation; record-weight fallback disabled"
-    )
     sheets = set(excel_file.sheet_names)
     info = _read_building_info(excel_file)
 
@@ -3115,346 +2893,382 @@ def build_assessment_pdf(
     fai_scenario=None,
     confirmed_critical_failures=None,
     assessor_name=None,
+    beneficiary_entity=None,
+    assessing_entity=None,
+    report_number=None,
+    inspection_name=None,
+    assessment_date=None,
+    assessor_comment=None,
+    engineering_recommendations=None,
 ):
-    """
-    Build a concise A4 PDF report from the latest completed assessment.
-    The report is generated in memory so Streamlit can download it directly.
+    """Create the approved two-page B02-style assessment report, dynamically.
+
+    Page 1: identity, building information, indices, MCDA/AI results, safety,
+            classifications, and the non-fusion reporting rule.
+    Page 2: per-flag safety outcomes, assessor comment, recommendations, signature.
+
+    This modifies presentation only; no MCDA/AI calculation is performed here.
+    All user-provided narrative remains user-provided; no comments or engineering
+    recommendations are invented by this function.
     """
     if not REPORTLAB_AVAILABLE:
-        raise RuntimeError(
-            "PDF report generation requires ReportLab. Install it with: pip install reportlab"
-        )
+        raise RuntimeError("Install reportlab to generate the assessment PDF.")
+    from reportlab.pdfgen.canvas import Canvas
 
     summary = _assessment_summary_to_dict(summary_df)
     if not summary:
-        raise ValueError("No completed assessment summary is available for PDF generation.")
+        raise ValueError("Complete an assessment before downloading its PDF report.")
 
-    buffer = BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        rightMargin=16 * mm,
-        leftMargin=16 * mm,
-        topMargin=14 * mm,
-        bottomMargin=17 * mm,
-        title="Building Assessment Summary Report",
-        author="Smart Assessment Model - University of Basra",
-        subject="Existing Building Assessment Summary",
-    )
+    navy = colors.HexColor("#0F4C5C")
+    teal = colors.HexColor("#2A9D8F")
+    teal_pale = colors.HexColor("#E8F3F0")
+    pale = colors.HexColor("#F3F9F7")
+    border = colors.HexColor("#A4B8B6")
+    alert = colors.HexColor("#C00000")
+    dark = colors.HexColor("#202020")
+    muted = colors.HexColor("#555555")
+    page_w, page_h = A4
+    margin = 17 * mm
+    content_w = page_w - 2 * margin
+    result = BytesIO()
+    pdf = Canvas(result, pagesize=A4, pageCompression=1)
+    pdf.setTitle("Building Assessment Summary Report")
+    pdf.setAuthor("University of Basra - Smart Assessment Model")
 
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "AssessmentReportTitle",
-        parent=styles["Title"],
-        fontName="Helvetica-Bold",
-        fontSize=15,
-        leading=18,
-        alignment=TA_CENTER,
-        textColor=colors.HexColor("#0F4C5C"),
-        spaceAfter=5,
-    )
-    subtitle_style = ParagraphStyle(
-        "AssessmentReportSubtitle",
-        parent=styles["Normal"],
-        fontName="Helvetica-Bold",
-        fontSize=9,
-        leading=12,
-        alignment=TA_CENTER,
-        textColor=colors.HexColor("#2A9D8F"),
-        spaceAfter=2,
-    )
-    section_style = ParagraphStyle(
-        "AssessmentSection",
-        parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
-        fontSize=11,
-        leading=14,
-        textColor=colors.HexColor("#0F4C5C"),
-        spaceBefore=7,
-        spaceAfter=5,
-    )
-    body_style = ParagraphStyle(
-        "AssessmentBody",
-        parent=styles["BodyText"],
-        fontName="Helvetica",
-        fontSize=8.5,
-        leading=11,
-        alignment=TA_LEFT,
-    )
-    body_bold_style = ParagraphStyle(
-        "AssessmentBodyBold",
-        parent=body_style,
-        fontName="Helvetica-Bold",
-    )
-    center_small_style = ParagraphStyle(
-        "AssessmentCenterSmall",
-        parent=body_style,
-        alignment=TA_CENTER,
-        fontSize=8,
-        textColor=colors.HexColor("#555555"),
-    )
-
-    story = []
-
-    # University logo already embedded in the application.
+    # Register optional Unicode fonts so the inequality signs print properly.
+    regular = "Helvetica"
+    heavy = "Helvetica-Bold"
     try:
-        logo_bytes = base64.b64decode(COLLEGE_LOGO_B64)
-        logo = RLImage(BytesIO(logo_bytes), width=20 * mm, height=20 * mm)
-        logo.hAlign = "CENTER"
-        story.append(logo)
-        story.append(Spacer(1, 2 * mm))
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        fdir = Path("/usr/share/fonts/truetype/dejavu")
+        if (fdir / "DejaVuSans.ttf").is_file() and (fdir / "DejaVuSans-Bold.ttf").is_file():
+            if "BasraReport" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont("BasraReport", str(fdir / "DejaVuSans.ttf")))
+                pdfmetrics.registerFont(TTFont("BasraReport-Bold", str(fdir / "DejaVuSans-Bold.ttf")))
+            regular, heavy = "BasraReport", "BasraReport-Bold"
     except Exception:
         pass
 
-    story.append(Paragraph("UNIVERSITY OF BASRA", subtitle_style))
-    story.append(Paragraph("COLLEGE OF ENGINEERING - CIVIL ENGINEERING DEPARTMENT", subtitle_style))
-    story.append(Spacer(1, 2 * mm))
-    story.append(Paragraph("SMART ASSESSMENT MODEL FOR EXISTING BUILDINGS", title_style))
-    story.append(Paragraph("IN URBAN AREAS OF BASRA GOVERNORATE", subtitle_style))
-    story.append(Paragraph("BUILDING ASSESSMENT SUMMARY REPORT", subtitle_style))
-    story.append(Spacer(1, 3 * mm))
-    story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#91B9B0")))
-    story.append(Spacer(1, 3 * mm))
+    def clean(value, missing="Not Available"):
+        if value is None:
+            return missing
+        try:
+            if pd.isna(value):
+                return missing
+        except (TypeError, ValueError):
+            pass
+        val = str(value).strip()
+        return val or missing
 
-    report_date = datetime.now().strftime("%d %B %Y")
-    story.append(
-        Table(
-            [
-                [Paragraph("<b>Report Date</b>", body_style), Paragraph(_pdf_safe_text(report_date), body_style)],
-                [Paragraph("<b>Result Source</b>", body_style), Paragraph(_pdf_safe_text(result_source or summary.get("Result Source")), body_style)],
-            ],
-            colWidths=[44 * mm, 132 * mm],
-            style=TableStyle([
-                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#E8F3F0")),
-                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#91B9B0")),
-                ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D9D9D9")),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]),
+    def para(value, size=8.2, bold=False, fg=dark, leading=None, alignment=TA_LEFT):
+        style = ParagraphStyle(
+            "dynamic_pdf_cell",
+            fontName=heavy if bold else regular,
+            fontSize=size,
+            leading=leading or size * 1.35,
+            textColor=fg,
+            alignment=alignment,
+            spaceAfter=0,
+            spaceBefore=0,
+            allowWidows=0,
+            allowOrphans=0,
         )
-    )
+        return Paragraph(html.escape(clean(value)).replace("\n", "<br/>"), style)
 
-    story.append(Paragraph("Building Information", section_style))
+    def rich(value, size=8.0, fg=dark, leading=None):
+        return Paragraph(value, ParagraphStyle(
+            "dynamic_pdf_rich", fontName=regular, fontSize=size,
+            leading=leading or size * 1.35, textColor=fg,
+        ))
+
+    def horizontal_line(y, color=border):
+        pdf.setStrokeColor(color)
+        pdf.setLineWidth(0.6)
+        pdf.line(margin, y, page_w - margin, y)
+
+    def heading(title, y, gap_after=5, font_size=11.5):
+        pdf.setFillColor(navy)
+        pdf.setFont(heavy, font_size)
+        pdf.drawString(margin + 1, y, title)
+        return y - (font_size + gap_after)
+
+    def draw_table(rows, widths, y, header=False, label_columns=(), special_rows=None,
+                   paddings=(5, 5), shade_label=True):
+        """Draw a ReportLab table and return its bottom coordinate."""
+        special_rows = special_rows or {}
+        pdata = []
+        for ir, row in enumerate(rows):
+            cells = []
+            for ic, value in enumerate(row):
+                if isinstance(value, Paragraph):
+                    cells.append(value)
+                    continue
+                is_header = header and ir == 0
+                # In highlighted cells retain contrast with a white typeface.
+                flag = special_rows.get((ir, ic), False)
+                cells.append(para(value, size=7.8 if len(widths) >= 4 else 8.1,
+                                  bold=is_header or ic in label_columns,
+                                  fg=colors.white if (is_header or flag) else dark,
+                                  leading=11 if len(widths) >= 4 else 11.15))
+            pdata.append(cells)
+        table_style = [
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BOX", (0, 0), (-1, -1), 0.5, border),
+            ("INNERGRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#D6DEDC")),
+            ("LEFTPADDING", (0, 0), (-1, -1), paddings[0]),
+            ("RIGHTPADDING", (0, 0), (-1, -1), paddings[0]),
+            ("TOPPADDING", (0, 0), (-1, -1), paddings[1]),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), paddings[1]),
+        ]
+        if header:
+            table_style.append(("BACKGROUND", (0, 0), (-1, 0), navy))
+        if shade_label and label_columns:
+            for column_index in label_columns:
+                if not header:
+                    table_style.append(("BACKGROUND", (column_index, 0), (column_index, -1), pale))
+        for (row_index, col_index), active in special_rows.items():
+            if active:
+                table_style.append(("BACKGROUND", (col_index, row_index), (col_index, row_index), alert))
+        tab = Table(pdata, colWidths=widths, style=TableStyle(table_style), hAlign="LEFT")
+        _, height = tab.wrap(content_w, 2000)
+        tab.drawOn(pdf, margin, y - height)
+        return y - height
+
+    def footer(page_number):
+        horizontal_line(36, colors.HexColor("#D9D9D9"))
+        pdf.setFillColor(muted)
+        pdf.setFont(regular, 6.7)
+        pdf.drawString(margin, 26, "Smart Assessment Model | University of Basra")
+        pdf.drawRightString(page_w-margin, 26, f"Page {page_number}")
+
+    # ----- PAGE ONE -----
+    # Reuse the institutional emblem embedded in the original application.
+    try:
+        raw_logo = base64.b64decode(COLLEGE_LOGO_B64)
+        from reportlab.lib.utils import ImageReader
+        pdf.drawImage(ImageReader(BytesIO(raw_logo)), page_w/2-10*mm,
+                      page_h-28*mm, width=20*mm, height=20*mm, mask="auto")
+    except Exception:
+        pass
+
+    pdf.setFillColor(teal)
+    pdf.setFont(heavy, 9.3)
+    pdf.drawCentredString(page_w/2, page_h-33*mm, "UNIVERSITY OF BASRA")
+    pdf.setFont(heavy, 8.1)
+    pdf.drawCentredString(page_w/2, page_h-39*mm,
+                          "COLLEGE OF ENGINEERING - CIVIL ENGINEERING DEPARTMENT")
+    pdf.setFillColor(navy)
+    pdf.setFont(heavy, 12.3)
+    pdf.drawCentredString(page_w/2, page_h-48*mm,
+                          "SMART ASSESSMENT MODEL FOR EXISTING BUILDINGS")
+    pdf.setFillColor(teal)
+    pdf.setFont(heavy, 8.4)
+    pdf.drawCentredString(page_w/2, page_h-54*mm,
+                          "IN URBAN AREAS OF BASRA GOVERNORATE")
+    pdf.drawCentredString(page_w/2, page_h-60*mm,
+                          "BUILDING ASSESSMENT SUMMARY REPORT")
+    horizontal_line(page_h-66*mm)
+    y = page_h-71*mm
+
+    if isinstance(assessment_date, datetime):
+        date_text = assessment_date.strftime("%d/%m/%Y")
+    elif hasattr(assessment_date, "strftime"):
+        date_text = assessment_date.strftime("%d/%m/%Y")
+    else:
+        date_text = clean(assessment_date, datetime.now().strftime("%d/%m/%Y"))
+
+    metadata = [
+        ["Beneficiary Entity", clean(beneficiary_entity, "Not Provided"),
+         "Assessing Entity", clean(assessing_entity, "UNIVERSITY OF BASRA")],
+        ["Report No.", clean(report_number, "Not Provided"),
+         "Inspection Name", clean(inspection_name, clean(assessor_name, "Not Provided"))],
+        ["Assessment Date", date_text,
+         "Result Source", clean(result_source or summary.get("Result Source"), "Assessment Session")],
+    ]
+    # About 176 mm wide total to match the source report.
+    y = draw_table(metadata, [37*mm, 50*mm, 37*mm, content_w-124*mm], y,
+                   label_columns=(0, 2), paddings=(4.2, 2.4))
+    y -= 12
+
+    y = heading("Building Information", y)
     building_rows = [
-        ["Building ID", summary.get("Building ID")],
-        ["Building Name", summary.get("Building Name")],
-        ["Building Function", summary.get("Building Function")],
-        ["Structural System", summary.get("Structural System")],
-        ["Building Age (Years)", summary.get("Building Age (Years)")],
-        ["Number of Floors", summary.get("Number of Floors")],
+        ["Field", "Value"],
+        ["Building ID", clean(summary.get("Building ID"))],
+        ["Building Name", clean(summary.get("Building Name"))],
+        ["Building Function", clean(summary.get("Building Function"))],
+        ["Structural System", clean(summary.get("Structural System"))],
+        ["Building Age (Years)", clean(summary.get("Building Age (Years)"))],
+        ["Number of Floors", clean(summary.get("Number of Floors"))],
     ]
-    building_table_data = [
-        [Paragraph("<b>Field</b>", body_style), Paragraph("<b>Value</b>", body_style)]
-    ] + [
-        [Paragraph(f"<b>{_pdf_safe_text(label)}</b>", body_style), Paragraph(_pdf_safe_text(value), body_style)]
-        for label, value in building_rows
-    ]
-    story.append(
-        Table(
-            building_table_data,
-            colWidths=[52 * mm, 124 * mm],
-            repeatRows=1,
-            style=TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F4C5C")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("BACKGROUND", (0, 1), (0, -1), colors.HexColor("#F8F5EE")),
-                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#91B9B0")),
-                ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D9D9D9")),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]),
-        )
-    )
+    y = draw_table(building_rows, [53*mm, content_w-53*mm], y, header=True,
+                   label_columns=(0,), paddings=(5, 2.4), shade_label=False)
+    y -= 12
 
-    if summary.get("Assessment Status"):
-        story.append(Paragraph(
-            "<b>Assessment status:</b> " + _pdf_safe_text(summary.get("Assessment Status")),
-            body_style,
-        ))
-        story.append(Paragraph(
-            "<b>Pending indices:</b> " + _pdf_safe_text(summary.get("Pending Indices", "None")),
-            body_style,
-        ))
-        if summary.get("Source Review Notes"):
-            story.append(Paragraph(
-                "<b>Source review:</b> " + _pdf_safe_text(summary.get("Source Review Notes")),
-                body_style,
-            ))
-        story.append(Spacer(1, 3 * mm))
-    story.append(Paragraph("Assessment Levels", section_style))
-    calculated_fai_value = summary.get("Calculated FAI", summary.get("FAI"))
-    predicted_fai_value = summary.get("AI-Predicted FAI", summary.get("Predicted FAI"))
-    index_rows = [
+    y = heading("Assessment Levels", y)
+    tri_numeric = _optional_fai_value(summary.get("TRI"))
+    if tri_numeric is None:
+        tri_explain = "FAI was calculated using the approved three-index scenario without test results."
+        tri_label = rich("Test Result Level (TRI)<br/><font size='6.7' color='#777777'>"+tri_explain+"</font>")
+    else:
+        tri_label = "Test Result Level (TRI)"
+    assessment_rows = [
+        ["Level", "Value"],
         ["Damage Level (DI)", _pdf_number(summary.get("DI"))],
         ["Physical Loss Level (PLI)", _pdf_number(summary.get("PLI"))],
-        ["Test Result Level (TRI)", _pdf_number(summary.get("TRI"))],
+        [tri_label, _pdf_number(summary.get("TRI"))],
         ["Sustainability Level (SI)", _pdf_number(summary.get("SI"))],
-        ["Calculated FAI (MCDA)", _pdf_number(calculated_fai_value)],
-        ["AI-Predicted FAI (Random Forest)", _pdf_number(predicted_fai_value)],
     ]
-    index_table_data = [
-        [Paragraph("<b>Level</b>", body_style), Paragraph("<b>Value</b>", body_style)]
-    ] + [
-        [Paragraph(_pdf_safe_text(label), body_style), Paragraph(_pdf_safe_text(value), body_style)]
-        for label, value in index_rows
+    y = draw_table(assessment_rows, [115*mm, content_w-115*mm], y,
+                   header=True, paddings=(5, 2.4))
+    y -= 11
+
+    y = heading("Final FAI Assessment and Safety Decision", y)
+    calculated = summary.get("Calculated FAI (MCDA)", summary.get("Calculated FAI", summary.get("FAI")))
+    predicted = summary.get("AI-Predicted FAI", summary.get("Predicted FAI"))
+    calculated_num = _optional_fai_value(calculated)
+    predicted_num = _optional_fai_value(predicted)
+    calc_class = get_fai_class(calculated_num) if calculated_num is not None else "Not Available"
+    predicted_class = get_fai_class(predicted_num) if predicted_num is not None else "Not Available"
+    crit = summary.get("Critical Failure Index", summary.get("Critical Failure Flag"))
+    override = clean(summary.get("Safety Override Status"))
+    decision = clean(summary.get("Final Decision"))
+    active_critical = str(crit).strip().lower() in {"1", "1.0", "yes", "true", "activated"}
+    active_override = override.lower() in {"activated", "yes", "true", "1"}
+    urgent = active_override or "immediate" in decision.lower() or "urgent" in decision.lower()
+    result_rows = [
+        ["Assessment Item", "Result"],
+        ["CALCULATED FAI (MCDA)", _pdf_number(calculated)],
+        ["CALCULATED FAI CONDITION", calc_class],
+        ["AI-PREDICTED FAI (RANDOM FOREST)", _pdf_number(predicted)],
+        ["AI-PREDICTED FAI CONDITION", predicted_class],
+        ["CRITICAL FAILURE INDEX", clean(crit)],
+        ["SAFETY OVERRIDE STATUS", override],
+        ["FINAL DECISION", decision],
     ]
-    story.append(
-        Table(
-            index_table_data,
-            colWidths=[116 * mm, 60 * mm],
-            repeatRows=1,
-            style=TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F4C5C")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("ALIGN", (1, 1), (1, -1), "CENTER"),
-                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#91B9B0")),
-                ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D9D9D9")),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ]),
-        )
-    )
+    flagged = {(5,1):active_critical, (6,1):active_override, (7,1):urgent}
+    y = draw_table(result_rows, [105*mm, content_w-105*mm], y, header=True,
+                   special_rows=flagged, label_columns=(0,), paddings=(5, 2.4))
+    y -= 10
 
-    calculated_fai_numeric = _optional_fai_value(calculated_fai_value)
-    predicted_fai_numeric = _optional_fai_value(predicted_fai_value)
-    calculated_condition = (
-        get_fai_class(calculated_fai_numeric)
-        if calculated_fai_numeric is not None
-        else "Not Available"
-    )
-    predicted_condition = (
-        get_fai_class(predicted_fai_numeric)
-        if predicted_fai_numeric is not None
-        else "Not Available"
-    )
-    critical_failure_index = summary.get(
-        "Critical Failure Index",
-        summary.get("Critical Failure Flag"),
-    )
-
-    story.append(Paragraph("Final Assessment", section_style))
-    final_rows = [
-        ["CALCULATED FAI CONDITION", calculated_condition],
-        ["AI-PREDICTED FAI CONDITION", predicted_condition],
-        ["CRITICAL FAILURE INDEX", critical_failure_index],
-        ["SAFETY OVERRIDE STATUS", summary.get("Safety Override Status")],
-        ["FINAL DECISION", summary.get("Final Decision")],
+    y = heading("FAI Classification Limits", y, gap_after=4)
+    less = "≤" if regular == "BasraReport" else "<="
+    limit_rows = [
+        ["Classification", "Good", "Moderate", "Poor", "Critical"],
+        ["FAI range", f"70 {less} FAI {less} 100", f"55 {less} FAI < 70",
+         f"40 {less} FAI < 55", f"0 {less} FAI < 40"],
     ]
-    final_table_data = []
-    for idx, (label, value) in enumerate(final_rows):
-        if idx == 0:
-            label_paragraph = Paragraph(
-                f'<font color="#FFFFFF"><b>{_pdf_safe_text(label)}</b></font>',
-                body_style,
-            )
-            value_paragraph = Paragraph(
-                f'<font color="#FFFFFF"><b>{_pdf_safe_text(value)}</b></font>',
-                body_style,
-            )
-        else:
-            label_paragraph = Paragraph(f"<b>{_pdf_safe_text(label)}</b>", body_style)
-            value_paragraph = Paragraph(_pdf_safe_text(value), body_style)
-        final_table_data.append([label_paragraph, value_paragraph])
-    final_table = Table(
-        final_table_data,
-        colWidths=[88 * mm, 88 * mm],
-        style=TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F4C5C")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("BACKGROUND", (0, 1), (0, -1), colors.HexColor("#E8F3F0")),
-            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#91B9B0")),
-            ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D9D9D9")),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("ALIGN", (1, 0), (1, -1), "CENTER"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ]),
-    )
-    story.append(final_table)
-    story.append(Spacer(1, 2 * mm))
-    story.append(
-        Paragraph(
-            "<b>Reporting rule:</b> The MCDA-calculated FAI and the AI-predicted FAI "
-            "are reported independently. No arithmetic mean or fused FAI is calculated.",
-            center_small_style,
+    y = draw_table(limit_rows, [39*mm, 42*mm, 37*mm, 30*mm, content_w-148*mm],
+                   y, header=True, paddings=(3.5, 2.6), label_columns=(0,))
+    y -= 8
+    explain = para("Classification limits adopted in this study; ranges refer to unrounded FAI values.",
+                   size=7.2, fg=muted, alignment=TA_CENTER)
+    _, h = explain.wrap(content_w, 100)
+    explain.drawOn(pdf, margin, y-h)
+    y -= h + 11
+    report_rule = para("Reporting rule: The MCDA-calculated FAI and the AI-predicted FAI "
+                       "are reported independently. No arithmetic mean or fused FAI is calculated.",
+                       size=7.4, fg=muted, alignment=TA_CENTER)
+    _, h = report_rule.wrap(content_w, 100)
+    report_rule.drawOn(pdf, margin, y-h)
+    y -= h
+    if y < 44:
+        raise ValueError(f"The first report page is too full: content bottom y={y:.1f}")
+    footer(1)
+    pdf.showPage()
+
+    # ----- PAGE TWO -----
+    pdf.setFillColor(navy)
+    pdf.setFont(heavy, 8.4)
+    pdf.drawString(margin, page_h-24*mm, "BUILDING ASSESSMENT SUMMARY REPORT")
+    pdf.setFillColor(muted)
+    pdf.setFont(regular, 8.0)
+    building_id = clean(summary.get("Building ID"))
+    pdf.drawRightString(page_w-margin, page_h-24*mm, "Building ID: " + building_id[:38])
+    horizontal_line(page_h-27*mm)
+    y = page_h-40*mm
+    y = heading("Critical Failure Assessment", y, gap_after=6)
+    confirmed = set(confirmed_critical_failures or [])
+    has_flag_data = confirmed_critical_failures is not None
+    critical_desc = {
+        "CF1": "Actual Partial or Total Collapse",
+        "CF2": "Structural Instability or Loss of Support",
+        "CF3": "Falling or Imminent Local Collapse Hazard",
+    }
+    flag_rows = [["Code", "Critical Failure Indicator", "Status"]]
+    special = {}
+    for idx, (code, description) in enumerate(critical_desc.items(), start=1):
+        status = "Activated" if code in confirmed else ("Not Activated" if has_flag_data else "Not Recorded")
+        flag_rows.append([code, description, status])
+        special[(idx,2)] = code in confirmed
+    y = draw_table(flag_rows, [19*mm, 123*mm, content_w-142*mm], y,
+                   header=True, special_rows=special, label_columns=(0,), paddings=(5, 6))
+    y -= 19
+
+    y = heading("Assessor Comment", y, gap_after=7, font_size=10.2)
+    comment_text = clean(assessor_comment, "No assessor comment entered.")
+    comment_style = ParagraphStyle("report_assessor_comment", fontName=regular,
+                                   fontSize=9, leading=13, textColor=dark)
+    comment_paragraph = Paragraph(html.escape(comment_text).replace("\n", "<br/>"), comment_style)
+    _, comment_height = comment_paragraph.wrap(content_w-4, 2000)
+    comment_paragraph.drawOn(pdf, margin+1.5, y-comment_height)
+    y -= comment_height + 20
+
+    y = heading("Engineering Recommendations", y, gap_after=8)
+    if isinstance(engineering_recommendations, (list, tuple)):
+        recommendations = [clean(x, "") for x in engineering_recommendations]
+    else:
+        source_text = clean(engineering_recommendations, "")
+        recommendations = [x.strip() for x in source_text.splitlines()]
+    import re
+    recommendations = [re.sub(r"^\s*(?:\d+[.)]|[-•])\s*", "", item).strip()
+                       for item in recommendations if item.strip()]
+    if not recommendations:
+        recommendations = ["No engineering recommendations entered by the assessor."]
+
+    # Select a readable font that keeps the supplied content on exactly page 2.
+    # Rather than silently truncating, raise a useful error when text cannot fit.
+    available_height = y - 106
+    selected = None
+    for font_size in (8.7, 8.3, 7.9, 7.5, 7.1):
+        rec_style = ParagraphStyle("report_recs", fontName=regular, fontSize=font_size,
+                                   leading=font_size*1.35, textColor=dark)
+        drawn = []
+        total = 0
+        for number, recommendation in enumerate(recommendations, start=1):
+            content = f"<b>{number}.</b> " + html.escape(recommendation)
+            p = Paragraph(content, rec_style)
+            _, rh = p.wrap(content_w-4, 2000)
+            drawn.append((p,rh))
+            total += rh + 11
+        if total <= available_height:
+            selected = drawn
+            break
+    if selected is None:
+        raise ValueError(
+            "Engineering recommendations do not fit the two-page report. "
+            "Please shorten the comment/recommendations before downloading; no text was removed."
         )
-    )
+    for paragraph, rh in selected:
+        paragraph.drawOn(pdf, margin+1.5, y-rh)
+        y -= rh + 11
 
-    confirmed_critical_failures = confirmed_critical_failures or []
-    if confirmed_critical_failures:
-        story.append(Spacer(1, 3 * mm))
-        story.append(
-            Table(
-                [[Paragraph(
-                    "<b>Confirmed Critical Failure Codes:</b> "
-                    + _pdf_safe_text(", ".join(confirmed_critical_failures)),
-                    body_style,
-                )]],
-                colWidths=[176 * mm],
-                style=TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FCE8E6")),
-                    ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#C00000")),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 7),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-                    ("TOPPADDING", (0, 0), (-1, -1), 6),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ]),
-            )
-        )
-
-    story.append(Spacer(1, 2 * mm))
-    assessor_display = (str(assessor_name).strip() if assessor_name else "")
-    if not assessor_display:
-        assessor_display = "____________________________"
-
-    # Assessor and signature are drawn in the lower-right page area instead of
-    # being part of the flowing story. This prevents the signature line from
-    # being pushed onto a second page when the report nearly fills page 1.
-
-    def _draw_footer(canvas, document):
-        canvas.saveState()
-        page_width, _ = A4
-
-        # Assessor block - lower right, above the footer rule.
-        # The assessment report is intentionally designed as a concise one-page
-        # summary, so this keeps the assessor name and signature together.
-        if document.page == 1:
-            canvas.setFillColor(colors.HexColor("#111111"))
-            canvas.setFont("Helvetica-Bold", 8.5)
-            canvas.drawRightString(
-                page_width - 16 * mm,
-                23.0 * mm,
-                "ASSESSOR: " + assessor_display,
-            )
-            canvas.drawRightString(
-                page_width - 16 * mm,
-                17.5 * mm,
-                "SIGNATURE: ____________________________",
-            )
-
-        canvas.setStrokeColor(colors.HexColor("#D9D9D9"))
-        canvas.setLineWidth(0.4)
-        canvas.line(16 * mm, 12 * mm, page_width - 16 * mm, 12 * mm)
-        canvas.setFillColor(colors.HexColor("#666666"))
-        canvas.setFont("Helvetica", 7)
-        canvas.drawString(16 * mm, 7.5 * mm, "Smart Assessment Model | University of Basra")
-        canvas.drawRightString(page_width - 16 * mm, 7.5 * mm, f"Page {document.page}")
-        canvas.restoreState()
-
-    doc.build(story, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
-    buffer.seek(0)
-    return buffer.getvalue()
+    # The assessor/signature area stays on page 2 after recommendations.
+    signature_top = min(y-12, 114)
+    if signature_top < 67:
+        raise ValueError("The assessor signature cannot fit the second report page.")
+    pdf.setFont(heavy, 8.6)
+    pdf.setFillColor(dark)
+    x = page_w * 0.47
+    pdf.drawString(x, signature_top, "Assessor Name")
+    pdf.setFont(regular, 8.6)
+    pdf.drawString(x + 37*mm, signature_top, clean(assessor_name, "Not Provided")[:55])
+    pdf.setFont(heavy, 8.6)
+    pdf.drawString(x, signature_top-21, "Signature")
+    pdf.line(x + 37*mm, signature_top-23, page_w-margin, signature_top-23)
+    footer(2)
+    pdf.save()
+    return result.getvalue()
 
 
 def _assessment_pdf_filename(summary_df):
@@ -3489,6 +3303,14 @@ SESSION_DEFAULTS = {
     "latest_building_condition": None,
 
     "report_assessor_name": "",
+    "report_beneficiary_entity": "",
+    "report_assessing_entity": "UNIVERSITY OF BASRA",
+    "report_number": "",
+    "report_inspection_name": "",
+    "report_assessment_date": datetime.now().date(),
+    "report_assessor_comment": "",
+    "report_engineering_recommendations": "",
+    "report_last_building_id": None,
 
     "latest_final_decision": None,
 
@@ -9863,34 +9685,15 @@ elif selected_mode == "Download Assessment Templates":
 elif selected_mode == "Upload Completed Assessment Files":
 
     st.title("Upload Completed Assessment Files")
+
     st.markdown(
         """
         Upload a **DI, PLI, TRI, SI, or Complete Building Assessment**
-        `.xlsx` template. The application recalculates from the source inputs.
-        Explicit member counts take precedence. For a category with no counts,
-        valid assessment-record weights already supplied by the workbook are used
-        automatically. The calculation basis is shown with the results.
+        `.xlsx` template. The application checks the entered data and
+        **recalculates the index from the source inputs** rather than trusting
+        a manually typed summary value. Missing required counts or observations remain **Pending**.
         """
     )
-
-    # This is committed assessment state, independent of the uploader widget.
-    # Accept a valid v4 session's old (name, digest, policy, protocol) identity
-    # without discarding its assessment when the repaired upload page first runs.
-    committed_result = st.session_state.get("last_uploaded_template_result")
-    committed_signature = st.session_state.get("last_uploaded_template_signature")
-    if (
-        committed_result is not None
-        and isinstance(committed_signature, (tuple, list))
-        and len(committed_signature) in (2, 4)
-    ):
-        old_digest = committed_signature[1]
-        if (
-            isinstance(old_digest, str) and len(old_digest) == 64
-            and all(character in "0123456789abcdef" for character in old_digest.lower())
-        ):
-            st.session_state.setdefault("last_uploaded_template_name", str(committed_signature[0]))
-            committed_signature = (old_digest, committed_result.get("Import_Protocol"))
-            st.session_state["last_uploaded_template_signature"] = committed_signature
 
     uploaded_assessment_file = st.file_uploader(
         "Upload Completed Excel Assessment Template",
@@ -9899,21 +9702,19 @@ elif selected_mode == "Upload Completed Assessment Files":
     )
 
     if uploaded_assessment_file is None:
-        if committed_result is None:
-            st.info("No completed assessment template has been uploaded.")
-        else:
-            st.info("No new file is selected. The current loaded assessment remains available below.")
+        st.info("No completed assessment template has been uploaded.")
+
     else:
-        file_bytes = uploaded_assessment_file.getvalue()
-        candidate_signature = (
-            hashlib.sha256(file_bytes).hexdigest(), UPLOAD_ASSESSMENT_PROTOCOL,
+        current_upload_signature = (
+            uploaded_assessment_file.name,
+            hashlib.sha256(uploaded_assessment_file.getvalue()).hexdigest(),
         )
-        st.write("**Selected File:**", uploaded_assessment_file.name)
-        if committed_result is not None and committed_signature != candidate_signature:
-            st.info(
-                "This selected file has not replaced the current assessment. "
-                "The loaded assessment remains available until this file is successfully loaded."
-            )
+        if st.session_state.get("last_uploaded_template_signature") != current_upload_signature:
+            _clear_upload_derived_results()
+            st.session_state["last_uploaded_template_result"] = None
+            st.session_state["last_uploaded_template_signature"] = current_upload_signature
+
+        st.write("**File Name:**", uploaded_assessment_file.name)
         st.caption(
             "Validation checks include structural-system compatibility, "
             "AHP element weights, input ranges, TRI availability, SI applicability, "
@@ -9927,213 +9728,175 @@ elif selected_mode == "Upload Completed Assessment Files":
             key="validate_uploaded_assessment_template",
         ):
             try:
-                candidate_result = process_uploaded_assessment_workbook(file_bytes)
-                calculation_fields = (
-                    "template_type", "DI", "PLI", "TRI", "SI", "FAI",
-                    "TRI_Availability_Flag", "FAI_Condition_Class", "FAI_Scenario",
-                    "Critical_Failure_Flag", "Safety_Override_Status",
-                )
-                same_calculation = (
-                    committed_result is not None
-                    and all(
-                        committed_result.get(field) == candidate_result.get(field)
-                        for field in calculation_fields
-                    )
-                    and committed_result.get("Confirmed_Critical_Failures", [])
-                    == candidate_result.get("Confirmed_Critical_Failures", [])
-                )
-                # The existing loader clears stale FAI/AI only after processing
-                # succeeds. Rechecking identical content preserves its prediction.
-                if committed_signature != candidate_signature or not same_calculation:
-                    load_uploaded_result_into_session(candidate_result)
-                elif candidate_result["template_type"] == "Complete Building Assessment":
-                    st.session_state["uploaded_complete_assessment"] = candidate_result
+                file_bytes = uploaded_assessment_file.getvalue()
+                result = process_uploaded_assessment_workbook(file_bytes)
+                load_uploaded_result_into_session(result)
 
-                st.session_state["last_uploaded_template_result"] = candidate_result
-                st.session_state["last_uploaded_template_signature"] = candidate_signature
-                st.session_state["last_uploaded_template_name"] = uploaded_assessment_file.name
-                st.session_state["last_uploaded_template_bytes"] = file_bytes
-                committed_result = candidate_result
-                committed_signature = candidate_signature
-                if candidate_result.get("Pending_Indices"):
-                    st.info("Assessment loaded. Missing calculation inputs are identified below.")
+                st.session_state["last_uploaded_template_result"] = result
+                if result.get("Pending_Indices"):
+                    st.warning("Assessment loaded for completion. Required indices remain Pending: "
+                               + ", ".join(result["Pending_Indices"]) + ".")
+                elif result.get("Import_Warnings"):
+                    st.info("Assessment calculations loaded; source review remains pending.")
                 else:
-                    st.success(f"{candidate_result['template_type']} calculations loaded successfully.")
+                    st.success(f"{result['template_type']} calculations loaded successfully.")
+
             except Exception as exc:
-                st.error("The selected assessment workbook did not pass validation.")
-                if st.session_state.get("last_uploaded_template_result") is not None:
-                    st.info("The previously loaded assessment has been retained.")
+                st.session_state["last_uploaded_template_result"] = None
+                st.error("The uploaded assessment workbook did not pass validation.")
                 st.exception(exc)
 
-    result = st.session_state.get("last_uploaded_template_result")
-    if result is not None:
-        loaded_name = st.session_state.get("last_uploaded_template_name", "Previously loaded workbook")
-        loaded_building = _excel_text(result.get("building_info", {}).get("Building_ID"))
-        st.write("**Current Loaded Assessment:**", loaded_building, "—", loaded_name)
-        if result.get("Import_Protocol") != UPLOAD_ASSESSMENT_PROTOCOL:
-            st.warning(
-                "This retained assessment was calculated under an earlier protocol. "
-                "Load its workbook again to recalculate before using Excel-mode AI."
-            )
+        result = st.session_state.get("last_uploaded_template_result")
+        if result is not None and result.get("Import_Protocol") != UPLOAD_ASSESSMENT_PROTOCOL:
+            _clear_upload_derived_results()
+            st.session_state["last_uploaded_template_result"] = None
+            result = None
+            st.info("Check and load this workbook again to apply the current B01 count requirements.")
 
-    if result is not None:
-        st.divider()
-        st.subheader("Uploaded Assessment Results")
-        st.write("**Assessment Status:**", result.get("Assessment_Status", "Reload to apply current count checks."))
+        if result is not None:
+            st.divider()
+            st.subheader("Uploaded Assessment Results")
+            st.write("**Assessment Status:**", result.get("Assessment_Status", "Reload to apply current count checks."))
 
-        template_type = result["template_type"]
-        st.write("**Detected Template:**", template_type)
+            template_type = result["template_type"]
+            st.write("**Detected Template:**", template_type)
 
-        calculation_messages = (
-            _di_review_messages(result["di_elements"], result.get("DI"))
-            if "di_elements" in result else []
-        )
-        if result.get("Pending_Indices"):
-            st.warning(
-                "Required calculation inputs are incomplete: "
-                + ", ".join(result["Pending_Indices"]) + "."
-            )
-        for calculation_message in calculation_messages:
-            st.warning(calculation_message)
-
-        if template_type == "DI":
-            st.metric("Damage Index (DI)", _format_upload_value(result.get("DI")))
-            st.info(
-                "DI remains Pending until the required counts and observations are available."
-                if result.get("DI") is None else
-                "DI has been loaded. FAI requires the building DI to be within 0-100."
-            )
-
-        elif template_type == "PLI":
-            st.metric("Physical Loss Index (PLI)", _format_upload_value(result.get("PLI")))
-            st.info(
-                "PLI has been loaded into the current session. "
-                "It can now be used by Calculate All Indices."
-            )
-
-        elif template_type == "TRI":
-            if int(result["TRI_Availability_Flag"]) == 1:
-                st.metric("Test Result Index (TRI)", _format_upload_value(result.get("TRI")))
-            else:
-                st.metric("Test Result Index (TRI)", "Not Available")
-            st.caption(
-                f"TRI Availability Flag = {int(result['TRI_Availability_Flag'])}"
-            )
-            st.info(
-                "TRI status has been loaded into the current session. "
-                "Not Available remains distinct from zero."
-            )
-
-        elif template_type == "SI":
-            st.metric("Sustainability Index (SI)", _format_upload_value(result.get("SI")))
-            st.info(
-                "SI has been loaded into the current session. "
-                "It can now be used by Calculate All Indices."
-            )
-
-        else:
-            metric1, metric2, metric3, metric4 = st.columns(4)
-            with metric1:
-                st.metric("DI", _format_upload_value(result.get("DI")))
-            with metric2:
-                st.metric("PLI", _format_upload_value(result.get("PLI")))
-            with metric3:
-                st.metric(
-                    "TRI",
-                    _format_upload_value(result.get("TRI"))
-                    if int(result["TRI_Availability_Flag"]) == 1
-                    else "Not Available",
-                )
-            with metric4:
-                st.metric("SI", _format_upload_value(result.get("SI")))
-
-            result_col1, result_col2, result_col3 = st.columns(3)
-            with result_col1:
-                st.metric("FAI", _format_upload_value(result.get("FAI")))
-            with result_col2:
-                st.metric("Condition Class", result["FAI_Condition_Class"])
-            with result_col3:
-                st.metric("Safety Override", result["Safety_Override_Status"])
-
-            st.write("**FAI Scenario:**", result["FAI_Scenario"])
-
-            if int(result["Critical_Failure_Flag"]) == 1:
-                st.error(
-                    "Critical Failure Safety Override is ACTIVATED. "
-                    "Immediate safety action is required independently of the numeric FAI."
-                )
-                if result["Confirmed_Critical_Failures"]:
-                    st.write(
-                        "**Confirmed Critical Failure Codes:** "
-                        + ", ".join(result["Confirmed_Critical_Failures"])
-                    )
-            else:
-                st.success(
-                    "No Critical Failure Safety Override was confirmed in the uploaded template."
-                )
-
-            with st.expander("View recalculated FAI details", expanded=False):
-                st.dataframe(
-                    result["fai_details"],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-            st.info(
-                "This assessment, including its Pending/source-review status and separate safety decision, "
-                "is available in Results & Reports."
-            )
-
-        for import_info in result.get("Import_Info", []):
-            st.info(import_info)
-        source_notes = [
-            message for message in result.get("Import_Warnings", [])
-            if message not in calculation_messages
-        ]
-        provenance = result.get("Import_Provenance", {})
-        if source_notes or provenance:
-            with st.expander("Source notes and calculation sources", expanded=False):
-                for source_note in source_notes:
-                    st.write(source_note)
-                if provenance:
+            for import_info in result.get("Import_Info", []):
+                st.info(import_info)
+            for import_warning in result.get("Import_Warnings", []):
+                st.warning(import_warning)
+            provenance = result.get("Import_Provenance", {})
+            if provenance:
+                with st.expander("Calculation sources", expanded=False):
                     st.dataframe(
                         pd.DataFrame(provenance.items(), columns=["Input", "Source"]),
                         use_container_width=True, hide_index=True,
                     )
-
-        comparison = result.get("Saved_Excel_Comparison")
-        if comparison is not None and not comparison.empty:
-            st.subheader("Saved Excel vs Recomputed B01")
-            st.caption(
-                "PLI is compared as raw physical loss (100 minus a saved benefit score when needed). "
-                "Saved Excel values are shown for comparison and do not drive the calculations."
-            )
-            if comparison["Status"].isin(["Different", "Stale saved value"]).any():
-                st.warning(
-                    "One or more saved Excel values differ from the recomputed B01 results. "
-                    "The assessment below uses the recomputed values; review the differences and source notes."
+            comparison = result.get("Saved_Excel_Comparison")
+            if comparison is not None and not comparison.empty:
+                st.subheader("Saved Excel vs Recomputed B01")
+                st.caption(
+                    "PLI is compared as raw physical loss (100 minus a saved benefit score when needed). "
+                    "Saved Excel values are shown for comparison and do not drive the calculations."
                 )
-            st.dataframe(comparison, use_container_width=True, hide_index=True)
+                if comparison["Status"].isin(["Different", "Stale saved value"]).any():
+                    st.warning(
+                        "One or more saved Excel values differ from the recomputed B01 results. "
+                        "The assessment below uses the recomputed values; review the differences and source notes."
+                    )
+                st.dataframe(comparison, use_container_width=True, hide_index=True)
 
-        st.divider()
-        st.subheader("Current Session Index Status")
+            if template_type in {"DI", "Complete Building Assessment"}:
+                for review_message in _di_review_messages(result["di_elements"], result["DI"]):
+                    st.warning(review_message)
 
-        current_di = st.session_state.get("calculated_di")
-        current_pli = st.session_state.get("calculated_pli")
-        current_tri = st.session_state.get("calculated_tri")
-        current_tri_flag = int(st.session_state.get("tri_availability_flag", 0) or 0)
-        current_si = st.session_state.get("calculated_si")
+            if template_type == "DI":
+                st.metric("Damage Index (DI)", _format_upload_value(result.get("DI")))
+                st.info(
+                    "DI remains Pending until the required counts and observations are available."
+                    if result.get("DI") is None else
+                    "DI has been loaded. FAI requires the building DI to be within 0-100."
+                )
 
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("DI", _format_upload_value(current_di, missing="Pending" if "DI" in result else "Not Loaded"))
-        c2.metric("PLI", f"{float(current_pli):.2f}" if current_pli is not None else "Not Loaded")
-        c3.metric(
-            "TRI",
-            f"{float(current_tri):.2f}"
-            if current_tri_flag == 1 and current_tri is not None
-            else "Not Available",
-        )
-        c4.metric("SI", f"{float(current_si):.2f}" if current_si is not None else "Not Loaded")
+            elif template_type == "PLI":
+                st.metric("Physical Loss Index (PLI)", _format_upload_value(result.get("PLI")))
+                st.info(
+                    "PLI has been loaded into the current session. "
+                    "It can now be used by Calculate All Indices."
+                )
+
+            elif template_type == "TRI":
+                if int(result["TRI_Availability_Flag"]) == 1:
+                    st.metric("Test Result Index (TRI)", _format_upload_value(result.get("TRI")))
+                else:
+                    st.metric("Test Result Index (TRI)", "Not Available")
+                st.caption(
+                    f"TRI Availability Flag = {int(result['TRI_Availability_Flag'])}"
+                )
+                st.info(
+                    "TRI status has been loaded into the current session. "
+                    "Not Available remains distinct from zero."
+                )
+
+            elif template_type == "SI":
+                st.metric("Sustainability Index (SI)", _format_upload_value(result.get("SI")))
+                st.info(
+                    "SI has been loaded into the current session. "
+                    "It can now be used by Calculate All Indices."
+                )
+
+            else:
+                metric1, metric2, metric3, metric4 = st.columns(4)
+                with metric1:
+                    st.metric("DI", _format_upload_value(result.get("DI")))
+                with metric2:
+                    st.metric("PLI", _format_upload_value(result.get("PLI")))
+                with metric3:
+                    st.metric(
+                        "TRI",
+                        _format_upload_value(result.get("TRI"))
+                        if int(result["TRI_Availability_Flag"]) == 1
+                        else "Not Available",
+                    )
+                with metric4:
+                    st.metric("SI", _format_upload_value(result.get("SI")))
+
+                result_col1, result_col2, result_col3 = st.columns(3)
+                with result_col1:
+                    st.metric("FAI", _format_upload_value(result.get("FAI")))
+                with result_col2:
+                    st.metric("Condition Class", result["FAI_Condition_Class"])
+                with result_col3:
+                    st.metric("Safety Override", result["Safety_Override_Status"])
+
+                st.write("**FAI Scenario:**", result["FAI_Scenario"])
+
+                if int(result["Critical_Failure_Flag"]) == 1:
+                    st.error(
+                        "Critical Failure Safety Override is ACTIVATED. "
+                        "Immediate safety action is required independently of the numeric FAI."
+                    )
+                    if result["Confirmed_Critical_Failures"]:
+                        st.write(
+                            "**Confirmed Critical Failure Codes:** "
+                            + ", ".join(result["Confirmed_Critical_Failures"])
+                        )
+                else:
+                    st.success(
+                        "No Critical Failure Safety Override was confirmed in the uploaded template."
+                    )
+
+                with st.expander("View recalculated FAI details", expanded=False):
+                    st.dataframe(
+                        result["fai_details"],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                st.info(
+                    "This assessment, including its Pending/source-review status and separate safety decision, "
+                    "is available in Results & Reports."
+                )
+
+            st.divider()
+            st.subheader("Current Session Index Status")
+
+            current_di = st.session_state.get("calculated_di")
+            current_pli = st.session_state.get("calculated_pli")
+            current_tri = st.session_state.get("calculated_tri")
+            current_tri_flag = int(st.session_state.get("tri_availability_flag", 0) or 0)
+            current_si = st.session_state.get("calculated_si")
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("DI", _format_upload_value(current_di, missing="Pending" if "DI" in result else "Not Loaded"))
+            c2.metric("PLI", f"{float(current_pli):.2f}" if current_pli is not None else "Not Loaded")
+            c3.metric(
+                "TRI",
+                f"{float(current_tri):.2f}"
+                if current_tri_flag == 1 and current_tri is not None
+                else "Not Available",
+            )
+            c4.metric("SI", f"{float(current_si):.2f}" if current_si is not None else "Not Loaded")
 
     st.stop()
 
@@ -10264,14 +10027,47 @@ elif selected_mode == "Results & Reports":
             "No arithmetic mean or fused FAI is calculated."
         )
 
-        _, assessor_col = st.columns([2, 1])
-        with assessor_col:
-            st.text_input(
-                "Assessor Name",
-                key="report_assessor_name",
-                placeholder="Enter assessor name for the PDF report",
-            )
-            st.markdown("**Signature:** __________________________")
+        # Prevent a report for a new building from inheriting the prior building's
+        # inspection comment, recommendations, beneficiary, or report number.
+        current_pdf_building_id = str(summary_dict_for_report.get("Building ID") or "").strip()
+        previous_pdf_building_id = st.session_state.get("report_last_building_id")
+        if previous_pdf_building_id != current_pdf_building_id:
+            if previous_pdf_building_id is not None:
+                for report_field in (
+                    "report_beneficiary_entity", "report_number",
+                    "report_inspection_name", "report_assessor_comment",
+                    "report_engineering_recommendations",
+                ):
+                    st.session_state[report_field] = ""
+                st.session_state["report_assessment_date"] = datetime.now().date()
+            st.session_state["report_last_building_id"] = current_pdf_building_id
+
+        st.markdown("**Two-page report details**")
+        st.caption(
+            "Enter the administrative information, inspection comments and engineering "
+            "recommendations that will appear on the two-page PDF. "
+            "The application never generates engineering recommendations automatically."
+        )
+        detail_a, detail_b = st.columns(2)
+        with detail_a:
+            st.text_input("Beneficiary Entity", key="report_beneficiary_entity")
+            st.text_input("Report No.", key="report_number")
+            st.text_input("Assessor Name", key="report_assessor_name")
+        with detail_b:
+            st.text_input("Assessing Entity", key="report_assessing_entity")
+            st.text_input("Inspection Name", key="report_inspection_name")
+            st.date_input("Assessment Date", key="report_assessment_date")
+        st.text_area(
+            "Assessor Comment (page 2)",
+            key="report_assessor_comment", height=110,
+            placeholder="Enter only the documented inspection comment."
+        )
+        st.text_area(
+            "Engineering Recommendations (page 2; one recommendation per line)",
+            key="report_engineering_recommendations", height=210,
+            placeholder="One recommendation per line, based on the engineering evidence."
+        )
+        st.markdown("**Signature:** __________________________")
 
         st.caption(
             "Result source: "
@@ -10281,10 +10077,9 @@ elif selected_mode == "Results & Reports":
         st.divider()
         st.subheader("PDF Assessment Report")
         st.caption(
-            "Download a dated summary report containing building information, "
-            "Calculated FAI and its condition, AI-Predicted FAI and its condition, "
-            "Critical Failure Index, Safety Override Status, "
-            "Final Decision, assessor name, and signature field."
+            "Download the two-page report containing all building and index details, "
+            "the independent MCDA and AI results, critical failure assessment, "
+            "assessor comment, recommendations, name and signature field."
         )
 
         if REPORTLAB_AVAILABLE:
@@ -10300,6 +10095,13 @@ elif selected_mode == "Results & Reports":
                         "latest_confirmed_critical_failures", []
                     ),
                     assessor_name=st.session_state.get("report_assessor_name", ""),
+                    beneficiary_entity=st.session_state.get("report_beneficiary_entity", ""),
+                    assessing_entity=st.session_state.get("report_assessing_entity", ""),
+                    report_number=st.session_state.get("report_number", ""),
+                    inspection_name=st.session_state.get("report_inspection_name", ""),
+                    assessment_date=st.session_state.get("report_assessment_date"),
+                    assessor_comment=st.session_state.get("report_assessor_comment", ""),
+                    engineering_recommendations=st.session_state.get("report_engineering_recommendations", ""),
                 )
 
                 st.download_button(
