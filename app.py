@@ -885,6 +885,35 @@ def get_fai_class(fai_value):
         return "Critical"
 
 
+def _render_assessment_result(calculated_fai, predicted_fai, override_active, final_decision):
+    """Compact result card: final decision, calculated FAI, RF estimate and safety status."""
+    calc_class = get_fai_class(float(calculated_fai)) if calculated_fai is not None else "Not Available"
+    pred_class = get_fai_class(float(predicted_fai)) if predicted_fai is not None else "Not Available"
+    palette = {"Good": "#2E7D32", "Moderate": "#B8860B", "Poor": "#E07B24",
+               "Critical": "#C62828", "Not Available": "#555555"}
+    colour = "#C62828" if override_active else palette.get(calc_class, "#555555")
+    headline = "SAFETY OVERRIDE" if override_active else calc_class.upper()
+    st.html(
+        f"""
+        <div style="border:2px solid {colour};border-radius:10px;padding:14px 18px;
+                    margin:6px 0 14px 0;text-align:center;background:#FFFFFF;">
+            <div style="font-size:13px;font-weight:700;color:#0F4C5C;letter-spacing:1px;">FINAL DECISION</div>
+            <div style="font-size:34px;font-weight:900;color:{colour};line-height:1.25;">{html.escape(headline)}</div>
+            <div style="font-size:14px;color:#444444;">{html.escape(str(final_decision or ""))}</div>
+        </div>
+        """
+    )
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Calculated FAI (MCDA)",
+                f"{float(calculated_fai):.2f}" if calculated_fai is not None else "Not Available")
+    col1.caption(f"Condition class: **{calc_class}**")
+    col2.metric("Random Forest Estimate",
+                f"{float(predicted_fai):.2f}" if predicted_fai is not None else "Not Available")
+    col2.caption(f"Class: **{pred_class}** — for comparison only")
+    col3.metric("Safety Override", "Activated" if override_active else "Not activated")
+    col3.caption("Critical failure observed" if override_active else "No critical failure observed")
+
+
 
 # ============================================================
 # EXCEL TEMPLATE DOWNLOAD / UPLOAD HELPERS
@@ -9491,9 +9520,6 @@ elif selected_mode == "Calculate Assessment Indices":
                 if tri_is_available
                 else "Not Available",
             )
-            st.caption(
-                f"TRI Availability Flag = {1 if tri_is_available else 0}"
-            )
 
         with index_col4:
             st.metric(
@@ -9562,16 +9588,7 @@ elif selected_mode == "Calculate Assessment Indices":
             fai_scenario = "TRI Not Available – 3-Index Assessment"
             applied_fai_weights = NO_TRI_FAI_WEIGHTS.copy()
 
-        scenario_col1, scenario_col2 = st.columns([2, 1])
-
-        with scenario_col1:
-            st.info(f"FAI Scenario: **{fai_scenario}**")
-
-        with scenario_col2:
-            st.metric(
-                "Applied Weight Sum",
-                f"{sum(applied_fai_weights.values()):.6f}",
-            )
+        st.info(f"FAI Scenario: **{fai_scenario}**")
 
         with st.expander(
             "View applied FAI weights",
@@ -9754,11 +9771,6 @@ elif selected_mode == "Calculate Assessment Indices":
                     ),
                 )
 
-            st.caption(
-                "FAI is a condition-performance score. "
-                "Critical Failure Safety Veto is assessed independently "
-                "and is not used as a numerical penalty in FAI."
-            )
 
             with st.expander(
                 "View technical FAI calculation details",
@@ -10035,10 +10047,8 @@ elif selected_mode == "Upload Completed Assessment Files":
     if result is not None:
         st.divider()
         st.subheader("Uploaded Assessment Results")
-        st.write("**Assessment Status:**", result.get("Assessment_Status", "Reload to apply current count checks."))
-
         template_type = result["template_type"]
-        st.write("**Detected Template:**", template_type)
+        st.caption(f"Template: {template_type}")
 
         calculation_messages = (
             _di_review_messages(result["di_elements"], result.get("DI"))
@@ -10054,38 +10064,20 @@ elif selected_mode == "Upload Completed Assessment Files":
 
         if template_type == "DI":
             st.metric("Damage Index (DI)", _format_upload_value(result.get("DI")))
-            st.info(
-                "DI remains Pending until the required counts and observations are available."
-                if result.get("DI") is None else
-                "DI has been loaded. FAI requires the building DI to be within 0-100."
-            )
+            if result.get("DI") is None:
+                st.info("DI remains Pending until the required counts and observations are available.")
 
         elif template_type == "PLI":
             st.metric("Physical Loss Index (PLI)", _format_upload_value(result.get("PLI")))
-            st.info(
-                "PLI has been loaded into the current session. "
-                "It can now be used by Calculate All Indices."
-            )
 
         elif template_type == "TRI":
             if int(result["TRI_Availability_Flag"]) == 1:
                 st.metric("Test Result Index (TRI)", _format_upload_value(result.get("TRI")))
             else:
                 st.metric("Test Result Index (TRI)", "Not Available")
-            st.caption(
-                f"TRI Availability Flag = {int(result['TRI_Availability_Flag'])}"
-            )
-            st.info(
-                "TRI status has been loaded into the current session. "
-                "Not Available remains distinct from zero."
-            )
 
         elif template_type == "SI":
             st.metric("Sustainability Index (SI)", _format_upload_value(result.get("SI")))
-            st.info(
-                "SI has been loaded into the current session. "
-                "It can now be used by Calculate All Indices."
-            )
 
         else:
             metric1, metric2, metric3, metric4 = st.columns(4)
@@ -10103,52 +10095,31 @@ elif selected_mode == "Upload Completed Assessment Files":
             with metric4:
                 st.metric("SI", _format_upload_value(result.get("SI")))
 
-            result_col1, result_col2, result_col3 = st.columns(3)
-            with result_col1:
-                st.metric("FAI", _format_upload_value(result.get("FAI")))
-            with result_col2:
-                st.metric("Condition Class", result["FAI_Condition_Class"])
-            with result_col3:
-                st.metric("Safety Override", result["Safety_Override_Status"])
-
-            st.write("**FAI Scenario:**", result["FAI_Scenario"])
-
-            if int(result["Critical_Failure_Flag"]) == 1:
-                st.error(
-                    "Critical Failure Safety Override is ACTIVATED. "
-                    "Immediate safety action is required independently of the numeric FAI."
-                )
-                if result["Confirmed_Critical_Failures"]:
-                    st.write(
-                        "**Confirmed Critical Failure Codes:** "
-                        + ", ".join(result["Confirmed_Critical_Failures"])
-                    )
-            else:
-                st.success(
-                    "No Critical Failure Safety Override was confirmed in the uploaded template."
-                )
-
-            with st.expander("View recalculated FAI details", expanded=False):
-                st.dataframe(
-                    result["fai_details"],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-            st.info(
-                "This assessment, including its Pending/source-review status and separate safety decision, "
-                "is available in Results & Reports."
+            _render_assessment_result(
+                result.get("FAI"), None,
+                int(result["Critical_Failure_Flag"]) == 1,
+                result.get("FAI_Scenario", ""),
             )
+            if int(result["Critical_Failure_Flag"]) == 1 and result["Confirmed_Critical_Failures"]:
+                st.error(
+                    "Confirmed critical failure codes: "
+                    + ", ".join(result["Confirmed_Critical_Failures"])
+                    + ". Immediate safety action is required."
+                )
+            st.caption("The full result and the PDF report are available in Results & Reports.")
 
-        for import_info in result.get("Import_Info", []):
-            st.info(import_info)
+
         source_notes = [
             message for message in result.get("Import_Warnings", [])
             if message not in calculation_messages
         ]
         provenance = result.get("Import_Provenance", {})
-        if source_notes or provenance:
+        import_infos = result.get("Import_Info", [])
+        if source_notes or provenance or import_infos:
             with st.expander("Source notes and calculation sources", expanded=False):
+                st.write("**Assessment Status:**", result.get("Assessment_Status", "Not recorded"))
+                for import_info in import_infos:
+                    st.write(import_info)
                 for source_note in source_notes:
                     st.write(source_note)
                 if provenance:
@@ -10159,18 +10130,15 @@ elif selected_mode == "Upload Completed Assessment Files":
 
         comparison = result.get("Saved_Excel_Comparison")
         if comparison is not None and not comparison.empty:
-            st.subheader("Saved Excel vs Recomputed B01")
-            st.caption(
-                "PLI is compared as raw physical loss (100 minus a saved benefit score when needed). "
-                "Saved Excel values are shown for comparison and do not drive the calculations."
-            )
             if comparison["Status"].isin(["Different", "Stale saved value"]).any():
                 st.warning(
-                    "One or more saved Excel values differ from the recomputed B01 results. "
-                    "The assessment below uses the recomputed values; review the differences and source notes."
+                    "Some values saved in the Excel file differ from the recalculated results; "
+                    "the recalculated values are used."
                 )
-            st.dataframe(comparison, use_container_width=True, hide_index=True)
+            with st.expander("Saved Excel values vs recalculated values", expanded=False):
+                st.dataframe(comparison, use_container_width=True, hide_index=True)
 
+    if result is not None and result["template_type"] in {"DI", "PLI", "TRI", "SI"}:
         st.divider()
         st.subheader("Current Session Index Status")
 
@@ -10224,19 +10192,6 @@ elif selected_mode == "Results & Reports":
 
     else:
 
-        st.dataframe(
-
-            st.session_state.latest_assessment_summary,
-
-            use_container_width=True,
-
-            hide_index=True,
-        )
-
-
-        st.divider()
-
-
         calculated_report_fai = st.session_state.get("latest_calculated_fai")
         ai_report_fai = st.session_state.get("latest_predicted_fai")
         calculated_report_condition = (
@@ -10249,36 +10204,6 @@ elif selected_mode == "Results & Reports":
             if ai_report_fai is not None
             else "Not Available"
         )
-
-        report_col1, report_col2, report_col3, report_col4 = st.columns(4)
-
-        with report_col1:
-            st.metric(
-                "Calculated FAI",
-                f"{float(calculated_report_fai):.2f}"
-                if calculated_report_fai is not None
-                else "Not Available",
-            )
-
-        with report_col2:
-            st.metric(
-                "AI-Predicted FAI",
-                f"{float(ai_report_fai):.2f}"
-                if ai_report_fai is not None
-                else "Not Available",
-            )
-
-        with report_col3:
-            st.metric(
-                "Calculated FAI Condition",
-                calculated_report_condition,
-            )
-
-        with report_col4:
-            st.metric(
-                "AI-Predicted FAI Condition",
-                ai_report_condition,
-            )
 
         st.session_state.latest_final_assessment_building_index = calculated_report_fai
         st.session_state.latest_building_condition = calculated_report_condition
@@ -10295,30 +10220,21 @@ elif selected_mode == "Results & Reports":
             "Not Available",
         )
 
-        st.subheader("Final Assessment")
-        final_assessment_display = pd.DataFrame(
-            [
-                ["CALCULATED FAI",
-                 f"{float(calculated_report_fai):.2f}" if calculated_report_fai is not None else "Not Available"],
-                ["CALCULATED FAI CONDITION", calculated_report_condition],
-                ["AI-PREDICTED FAI",
-                 f"{float(ai_report_fai):.2f}" if ai_report_fai is not None else "Not Available"],
-                ["AI-PREDICTED FAI CONDITION", ai_report_condition],
-                ["CRITICAL FAILURE INDEX", critical_failure_index],
-                ["SAFETY OVERRIDE STATUS", safety_status_for_report],
-                ["FINAL DECISION", st.session_state.latest_final_decision],
-            ],
-            columns=["Final Assessment Item", "Result"],
+        _render_assessment_result(
+            calculated_report_fai, ai_report_fai,
+            str(safety_status_for_report).strip().lower() in {"activated", "yes", "true", "1"}
+            or str(critical_failure_index).strip() in {"1", "1.0"},
+            st.session_state.get("latest_final_decision")
+            or summary_dict_for_report.get("Final Decision", ""),
         )
-        st.dataframe(
-            final_assessment_display,
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.caption(
-            "Calculated FAI and AI-Predicted FAI are reported independently. "
-            "No arithmetic mean or fused FAI is calculated."
-        )
+        with st.expander("Full assessment details", expanded=False):
+            st.dataframe(
+                st.session_state.latest_assessment_summary,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.divider()
 
         # Prevent a report for a new building from inheriting the prior building's
         # inspection comment, recommendations, beneficiary, or report number.
@@ -10361,11 +10277,6 @@ elif selected_mode == "Results & Reports":
             placeholder="One recommendation per line, based on the engineering evidence."
         )
         st.markdown("**Signature:** __________________________ &nbsp;&nbsp; **Date:** ______________")
-
-        st.caption(
-            "Result source: "
-            + str(st.session_state.get("latest_result_source") or "Assessment Session")
-        )
 
         st.divider()
         st.subheader("PDF Assessment Report")
@@ -11166,70 +11077,10 @@ elif selected_mode == "AI Assessment from Existing Indices":
             calculated_condition = calculated_fai_class
             ai_predicted_condition = predicted_class
 
-            assessment_col1, assessment_col2, assessment_col3, assessment_col4 = (
-                st.columns(4)
+            _render_assessment_result(
+                calculated_fai, predicted_fai,
+                critical_failure_flag == 1, final_decision,
             )
-
-            with assessment_col1:
-                st.metric(
-                    "Calculated FAI",
-                    f"{calculated_fai:.2f}",
-                )
-
-            with assessment_col2:
-                st.metric(
-                    "AI-Predicted FAI",
-                    f"{predicted_fai:.2f}",
-                )
-
-            with assessment_col3:
-                st.metric(
-                    "Calculated FAI Condition",
-                    calculated_condition,
-                )
-
-            with assessment_col4:
-                st.metric(
-                    "AI-Predicted FAI Condition",
-                    ai_predicted_condition,
-                )
-
-            st.caption(
-                "Calculated FAI and AI-Predicted FAI are reported independently; "
-                "no arithmetic mean is calculated. FAI Scenario: " + calculated_fai_scenario
-            )
-
-
-            st.subheader(
-                "Safety and Final Decision"
-            )
-
-
-            st.write(
-                "**CRITICAL FAILURE INDEX:** "
-                + str(critical_failure_flag)
-            )
-
-            st.write(
-                "**SAFETY OVERRIDE STATUS:** "
-                + safety_override_status
-            )
-
-
-            if critical_failure_flag == 1:
-
-                st.error(
-                    "Final Decision: "
-                    + final_decision
-                )
-
-
-            else:
-
-                st.success(
-                    "Final Decision: "
-                    + final_decision
-                )
 
 
             # =================================================
@@ -11368,16 +11219,12 @@ elif selected_mode == "AI Assessment from Existing Indices":
             )
 
 
-            st.subheader(
-                "Building Assessment Summary"
-            )
-
-
-            st.dataframe(
-                summary_df,
-                use_container_width=True,
-                hide_index=True,
-            )
+            with st.expander("Full assessment details", expanded=False):
+                st.dataframe(
+                    summary_df,
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
 
             # =================================================
