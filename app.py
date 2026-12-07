@@ -4092,7 +4092,7 @@ if selected_mode == "Home":
 
             This application integrates engineering assessment
             indices, artificial intelligence prediction, and an
-            independent Critical Failure Safety Veto for decision
+            independent Safety Override for decision
             support in existing-building assessment.
 
         </div>
@@ -4255,7 +4255,7 @@ elif selected_mode == "Instructions":
 
     with interpretation_col2:
         st.error(
-            "The Critical Failure Safety Veto is independent of the numerical FAI. "
+            "The Safety Override is independent of the numerical FAI. "
             "When activated, it requires immediate safety action."
         )
 
